@@ -1,4 +1,4 @@
-﻿[project]
+[project]
 name = "meshcompute"
 version = "0.1.0"
 description = "Trusted-LAN distributed compute node registry"
