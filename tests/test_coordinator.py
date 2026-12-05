@@ -87,3 +87,39 @@ def test_dashboard_is_served():
     assert 'MeshCompute' in response.text
     assert 'job-form' in response.text
 
+
+
+def test_memory_fill_request_is_capped(monkeypatch, tmp_path):
+    client, headers = setup_client(monkeypatch, tmp_path)
+    response = client.post("/api/v1/jobs", headers=headers, json={
+        "name": "oversize", "required_cpu_cores": 1,
+        "required_memory_bytes": 8 * 1024**3 + 1, "operation": "memory_fill",
+    })
+    assert response.status_code == 422
+
+
+def test_memory_fill_writes_requested_bytes(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from agent.mesh_agent import main as agent
+
+    size = 2 * 1024**2
+    monkeypatch.setattr(agent.psutil, "virtual_memory", lambda: SimpleNamespace(available=size + 5 * 1024**3))
+    result = agent.execute_job({"operation": "memory_fill", "required_memory_bytes": size})
+    assert result == hashlib.sha256(bytes([0xA5]) * size).hexdigest()
+
+
+def test_memory_fill_refuses_without_safety_reserve(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.mesh_agent import main as agent
+
+    size = 2 * 1024**2
+    monkeypatch.setattr(agent.psutil, "virtual_memory", lambda: SimpleNamespace(available=size))
+    try:
+        agent.execute_job({"operation": "memory_fill", "required_memory_bytes": size})
+    except ValueError as exc:
+        assert "4 GiB reserve" in str(exc)
+    else:
+        raise AssertionError("memory_fill should enforce the available-memory reserve")

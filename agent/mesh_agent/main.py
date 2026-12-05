@@ -1,4 +1,5 @@
-﻿import os
+﻿import hashlib
+import os
 import platform
 import time
 import uuid
@@ -35,14 +36,33 @@ def hardware(node_id: str) -> dict:
     }
 
 
-def execute_job(job: dict) -> int:
-    """Execute only the built-in operation allowlist; never evaluate submitted code."""
-    if job.get("operation") != "sum_ints":
-        raise ValueError("Unsupported operation")
-    numbers = job.get("numbers")
-    if not isinstance(numbers, list) or any(type(value) is not int for value in numbers):
-        raise ValueError("sum_ints requires a list of integers")
-    return sum(numbers)
+def execute_job(job: dict) -> int | str:
+    """Execute built-in workloads only; never evaluate submitted code."""
+    operation = job.get("operation")
+    if operation == "sum_ints":
+        numbers = job.get("numbers")
+        if not isinstance(numbers, list) or any(type(value) is not int for value in numbers):
+            raise ValueError("sum_ints requires a list of integers")
+        return sum(numbers)
+    if operation == "memory_fill":
+        size = int(job.get("required_memory_bytes", 0))
+        maximum = 8 * 1024**3
+        safety_reserve = 4 * 1024**3
+        if size <= 0 or size > maximum:
+            raise ValueError("memory_fill must request between 1 byte and 8 GiB")
+        if psutil.virtual_memory().available < size + safety_reserve:
+            raise ValueError("Insufficient free RAM; memory_fill requires the requested amount plus a 4 GiB reserve")
+        try:
+            buffer = bytearray(size)
+        except (MemoryError, OverflowError) as exc:
+            raise ValueError("Agent could not allocate the requested RAM") from exc
+        block = bytes([0xA5]) * min(1024**2, size)
+        for offset in range(0, size, len(block)):
+            buffer[offset:offset + len(block)] = block[:min(len(block), size - offset)]
+        digest = hashlib.sha256(buffer).hexdigest()
+        del buffer
+        return digest
+    raise ValueError("Unsupported operation")
 
 
 def process_one_job(client: httpx.Client, url: str, headers: dict, node_id: str) -> None:

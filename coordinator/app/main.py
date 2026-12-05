@@ -39,7 +39,7 @@ class JobRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     required_cpu_cores: int = Field(ge=1)
     required_memory_bytes: int = Field(gt=0)
-    operation: Literal["sum_ints"] = "sum_ints"
+    operation: Literal["sum_ints", "memory_fill"] = "sum_ints"
     numbers: list[int] = Field(default_factory=list, max_length=100_000)
 
 
@@ -53,12 +53,12 @@ class Job(BaseModel):
     node_id: uuid.UUID | None
     operation: str = "sum_ints"
     numbers: list[int] = Field(default_factory=list)
-    result: int | None = None
+    result: int | str | None = None
     error: str | None = None
 
 
 class JobResult(BaseModel):
-    result: int | None = None
+    result: int | str | None = None
     error: str | None = Field(default=None, max_length=500)
 
 
@@ -236,6 +236,8 @@ def node(node_id: uuid.UUID, authorization: str | None = Header(default=None)) -
 @app.post("/api/v1/jobs", response_model=Job)
 def submit_job(request: JobRequest, authorization: str | None = Header(default=None)) -> Job:
     auth(authorization)
+    if request.operation == "memory_fill" and request.required_memory_bytes > 8 * 1024**3:
+        raise HTTPException(422, "memory_fill is limited to 8 GiB")
     return schedule(request)
 
 
