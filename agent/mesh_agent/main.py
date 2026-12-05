@@ -12,7 +12,8 @@ import httpx
 import psutil
 
 HEARTBEAT_SECONDS = 5
-DOCKER_IMAGE = os.getenv("MESH_DOCKER_IMAGE", "meshcompute/python-runner:0.1")
+CONTAINER_RUNTIME = os.getenv("MESH_CONTAINER_RUNTIME", "podman")
+RUNNER_IMAGE = os.getenv("MESH_RUNNER_IMAGE", "meshcompute/python-runner:0.1")
 JOB_TIMEOUT_SECONDS = 300
 MAX_OUTPUT_BYTES = 16_384
 
@@ -57,22 +58,24 @@ def execute_python_job(job: dict) -> str:
         raise ValueError("Python job has no source code")
     cpu = int(job["required_cpu_cores"])
     memory = int(job["required_memory_bytes"])
-    with tempfile.TemporaryDirectory(prefix="meshcompute-job-") as workdir:
+    job_root = Path.home() / ".meshcompute" / "jobs"
+    job_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="meshcompute-job-", dir=job_root) as workdir:
         script = Path(workdir) / "main.py"
         script.write_text(source, encoding="utf-8")
         mount = f"type=bind,source={workdir},target=/job,readonly"
         container_name = f"mesh-job-{uuid.uuid4().hex}"
         command = [
-            "docker", "run", "--rm", f"--name={container_name}", "--pull=never", "--network=none",
+            CONTAINER_RUNTIME, "run", "--rm", f"--name={container_name}", "--pull=never", "--network=none",
             f"--cpus={cpu}", f"--memory={memory}", "--pids-limit=64", "--read-only",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--user=10001:10001",
-            "--mount", mount, "--workdir=/job", DOCKER_IMAGE, "python", "/job/main.py",
+            "--mount", mount, "--workdir=/job", RUNNER_IMAGE, "python", "/job/main.py",
         ]
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except FileNotFoundError as exc:
-            raise ValueError("Docker CLI is not installed on this agent") from exc
+            raise ValueError(f"{CONTAINER_RUNTIME} CLI is not installed on this agent") from exc
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
         readers = [
@@ -85,7 +88,7 @@ def execute_python_job(job: dict) -> str:
             return_code = process.wait(timeout=JOB_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired as exc:
             try:
-                subprocess.run(["docker", "kill", container_name], timeout=10, check=False,
+                subprocess.run([CONTAINER_RUNTIME, "kill", container_name], timeout=10, check=False,
                                capture_output=True)
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -176,3 +179,5 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+
+

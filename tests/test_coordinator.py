@@ -150,7 +150,7 @@ def test_python_job_requires_source(monkeypatch, tmp_path):
     assert response.status_code == 422
 
 
-def test_python_runner_uses_restricted_docker_command(monkeypatch):
+def test_python_runner_uses_restricted_podman_command(monkeypatch):
     import io
 
     from agent.mesh_agent import main as agent
@@ -173,8 +173,10 @@ def test_python_runner_uses_restricted_docker_command(monkeypatch):
     })
     assert output == "hello\\n"
     command = calls[0]
+    assert command[0] == "podman"
     assert "--network=none" in command
     assert "--read-only" in command
     assert "--cap-drop=ALL" in command
     assert "--pull=never" in command
     assert "--privileged" not in command
+
