@@ -1,6 +1,9 @@
 ﻿import hashlib
 import os
 import platform
+import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -9,6 +12,9 @@ import httpx
 import psutil
 
 HEARTBEAT_SECONDS = 5
+DOCKER_IMAGE = os.getenv("MESH_DOCKER_IMAGE", "meshcompute/python-runner:0.1")
+JOB_TIMEOUT_SECONDS = 300
+MAX_OUTPUT_BYTES = 16_384
 
 
 def identity_path() -> Path:
@@ -36,8 +42,69 @@ def hardware(node_id: str) -> dict:
     }
 
 
+def _read_limited(stream, chunks: list[bytes]) -> None:
+    kept = 0
+    while data := stream.read(4096):
+        if kept < MAX_OUTPUT_BYTES:
+            part = data[:MAX_OUTPUT_BYTES - kept]
+            chunks.append(part)
+            kept += len(part)
+
+
+def execute_python_job(job: dict) -> str:
+    source = job.get("source_code")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("Python job has no source code")
+    cpu = int(job["required_cpu_cores"])
+    memory = int(job["required_memory_bytes"])
+    with tempfile.TemporaryDirectory(prefix="meshcompute-job-") as workdir:
+        script = Path(workdir) / "main.py"
+        script.write_text(source, encoding="utf-8")
+        mount = f"type=bind,source={workdir},target=/job,readonly"
+        container_name = f"mesh-job-{uuid.uuid4().hex}"
+        command = [
+            "docker", "run", "--rm", f"--name={container_name}", "--pull=never", "--network=none",
+            f"--cpus={cpu}", f"--memory={memory}", "--pids-limit=64", "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--user=10001:10001",
+            "--mount", mount, "--workdir=/job", DOCKER_IMAGE, "python", "/job/main.py",
+        ]
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError as exc:
+            raise ValueError("Docker CLI is not installed on this agent") from exc
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        readers = [
+            threading.Thread(target=_read_limited, args=(process.stdout, stdout_chunks), daemon=True),
+            threading.Thread(target=_read_limited, args=(process.stderr, stderr_chunks), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            return_code = process.wait(timeout=JOB_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                subprocess.run(["docker", "kill", container_name], timeout=10, check=False,
+                               capture_output=True)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                process.kill()
+                process.wait()
+            raise ValueError(f"Python job exceeded {JOB_TIMEOUT_SECONDS} seconds") from exc
+        for reader in readers:
+            reader.join(timeout=2)
+        stdout = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+        stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if return_code:
+            message = stderr.strip() or f"Container exited with status {return_code}"
+            raise ValueError(message[:500])
+        return stdout + ("\n[output truncated]" if len(stdout.encode()) >= MAX_OUTPUT_BYTES else "")
+
+
 def execute_job(job: dict) -> int | str:
-    """Execute built-in workloads only; never evaluate submitted code."""
+    """Run allowlisted built-ins or user Python in the constrained local runner container."""
     operation = job.get("operation")
     if operation == "sum_ints":
         numbers = job.get("numbers")
@@ -62,6 +129,8 @@ def execute_job(job: dict) -> int | str:
         digest = hashlib.sha256(buffer).hexdigest()
         del buffer
         return digest
+    if operation == "python":
+        return execute_python_job(job)
     raise ValueError("Unsupported operation")
 
 
@@ -73,9 +142,9 @@ def process_one_job(client: httpx.Client, url: str, headers: dict, node_id: str)
         return
     try:
         result = {"result": execute_job(job)}
-        print(f"Completed job {job['job_id']}: {result['result']}", flush=True)
-    except (ValueError, TypeError) as exc:
-        result = {"error": str(exc)}
+        print(f"Completed job {job['job_id']}: {result['result'][:160] if isinstance(result['result'], str) else result['result']}", flush=True)
+    except (ValueError, TypeError, OSError) as exc:
+        result = {"error": str(exc)[:500]}
         print(f"Failed job {job['job_id']}: {exc}", flush=True)
     response = client.post(
         f"{url}/api/v1/jobs/{job['job_id']}/result", params={"node_id": node_id},

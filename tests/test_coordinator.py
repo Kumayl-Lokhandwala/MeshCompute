@@ -123,3 +123,58 @@ def test_memory_fill_refuses_without_safety_reserve(monkeypatch):
         assert "4 GiB reserve" in str(exc)
     else:
         raise AssertionError("memory_fill should enforce the available-memory reserve")
+
+
+def test_python_source_is_delivered_only_to_assigned_agent(monkeypatch, tmp_path):
+    client, headers = setup_client(monkeypatch, tmp_path)
+    worker = register_node(client, headers)
+    response = client.post("/api/v1/jobs", headers=headers, json={
+        "name": "hello", "required_cpu_cores": 1, "required_memory_bytes": 1024,
+        "operation": "python", "source_code": "print('hello')",
+    })
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    claim = client.get(f"/api/v1/nodes/{worker['node_id']}/jobs/next", headers=headers)
+    assert claim.status_code == 200
+    assert claim.json()["job_id"] == job_id
+    assert claim.json()["source_code"] == "print('hello')"
+    assert "source_code" not in client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
+
+
+def test_python_job_requires_source(monkeypatch, tmp_path):
+    client, headers = setup_client(monkeypatch, tmp_path)
+    response = client.post("/api/v1/jobs", headers=headers, json={
+        "name": "empty", "required_cpu_cores": 1, "required_memory_bytes": 1024,
+        "operation": "python",
+    })
+    assert response.status_code == 422
+
+
+def test_python_runner_uses_restricted_docker_command(monkeypatch):
+    import io
+
+    from agent.mesh_agent import main as agent
+
+    calls = []
+
+    class FakeProcess:
+        def __init__(self, command, **kwargs):
+            calls.append(command)
+            self.stdout = io.BytesIO(b"hello\\n")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(agent.subprocess, "Popen", FakeProcess)
+    output = agent.execute_python_job({
+        "source_code": "print('hello')", "required_cpu_cores": 1,
+        "required_memory_bytes": 1024,
+    })
+    assert output == "hello\\n"
+    command = calls[0]
+    assert "--network=none" in command
+    assert "--read-only" in command
+    assert "--cap-drop=ALL" in command
+    assert "--pull=never" in command
+    assert "--privileged" not in command

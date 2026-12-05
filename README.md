@@ -1,37 +1,54 @@
-﻿# MeshCompute dashboard and compute cluster
+﻿# MeshCompute: LAN compute dashboard
 
-The coordinator serves a browser dashboard at `/` for inspecting nodes and submitting jobs. MeshCompute currently supports integer summation and a bounded memory-fill/checksum task.
+MeshCompute registers nodes, schedules resource requests, and dispatches workloads. The dashboard is served by the coordinator at `/`.
 
 ## Setup
 
-Install Python 3.12 and uv. From the repository root, install dependencies with `uv sync --extra dev`. Copy `.env.example` to `.env` on each machine and set a strong shared `MESH_API_TOKEN`. On workers, set `MESH_COORDINATOR_URL` to the coordinator LAN address. Keep `.env` private and use only on a trusted LAN.
+Install Python 3.12 and uv. From the repository root, install dependencies with `uv sync --extra dev`. Copy `.env.example` to `.env` on each machine and configure the same strong `MESH_API_TOKEN`. Set `MESH_COORDINATOR_URL` to the coordinator LAN address on each worker. Keep the coordinator restricted to a trusted LAN.
+
+For arbitrary Python jobs, install Docker Desktop on every worker and enable Linux containers. Build the fixed runner image locally on every worker from the updated repository:
+
+```powershell
+docker build -t meshcompute/python-runner:0.1 -f docker/runner/Dockerfile docker/runner
+```
+
+The agent invokes the local Docker CLI. It does not expose the Docker daemon or mount its socket into job containers. The image uses Python 3.12 and needs no Python packages.
 
 ## Run
 
-On the coordinator, from the repository root:
+Start the coordinator on Windows, from the repository root:
 
 ```powershell
 uv run --env-file .env uvicorn coordinator.app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Open `http://127.0.0.1:8000` on the coordinator or `http://<coordinator-lan-ip>:8000` from another trusted machine. Enter the API token and click **Connect**. The dashboard displays node status, CPU and RAM, plus recent job results. The token stays in the browser tab session.
+Open `http://127.0.0.1:8000` locally or `http://<coordinator-lan-ip>:8000` from a trusted machine. Enter the API token and click **Connect**.
 
-On each worker, update the agent code and start it from the repository root:
+Start each worker agent from the updated repository root:
 
 ```powershell
 uv run --env-file .env --directory agent python -m mesh_agent.main
 ```
 
-## Submit jobs
+On macOS, use the same commands from a terminal. Build the runner image on the Mac as well.
 
-Choose **Add integers** for a small example or **Memory fill and checksum** to allocate and write across the selected memory size. To request 8 GiB, set **Memory (GiB)** to `8`. The agent caps this workload at 8 GiB and refuses to start unless it sees the requested amount plus an additional 4 GiB of available RAM. It releases the allocation after computing and reporting a checksum.
+## Submit Python code
 
-Allow a few seconds for the agent’s next poll; the dashboard refreshes every five seconds. Memory-fill work can create memory pressure. It runs in the agent process without container isolation, so use only on a trusted development machine and close memory-heavy applications first. It does not run submitted code, shell commands, or images.
+In the dashboard choose **Run Python script**, enter a name and resource limits, then write a Python 3.12 script in the code area. For example:
+
+```python
+print("hello from", __import__("platform").system())
+print("sum:", sum(range(1_000_001)))
+```
+
+The selected worker runs the script in a local container with a read-only root filesystem, no network, no added Linux capabilities, a non-root user, a process limit, CPU and memory limits, a 5-minute timeout, and a 16 KiB output cap. Only the script is mounted read-only. The dashboard displays stdout on completion and error details if the job fails. User scripts are limited to 64 KiB and Python’s standard library; dependency installation and input-file upload are not supported yet.
+
+Built-in **Add integers** and **Memory fill and checksum** workloads remain available. Memory fill is a bounded operation run by the agent process; it supports up to 8 GiB and requires an additional 4 GiB available-memory reserve.
 
 ## Verify
 
 Run `uv run pytest` and `uv run ruff check .` from the repository root.
 
-## Limits and security
+## Security and limitations
 
-Only the two built-in operations are executable. Jobs with no eligible node remain queued; queued-job rescheduling, cancellation, retries, crash recovery and container isolation are not implemented. HTTP is unencrypted; do not expose the coordinator publicly.
+This is for trusted development machines and trusted code only. Containers reduce exposure but are not a strong multi-tenant security boundary. Do not run hostile code or expose the coordinator publicly. Containerized Python jobs have no network access by default; no arbitrary shell command or image can be submitted. Queued-job rescheduling, cancellation, retries, crash recovery, and durable execution leases remain future work. HTTP is unencrypted, so use only on a trusted LAN.

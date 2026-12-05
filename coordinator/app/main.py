@@ -39,8 +39,9 @@ class JobRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     required_cpu_cores: int = Field(ge=1)
     required_memory_bytes: int = Field(gt=0)
-    operation: Literal["sum_ints", "memory_fill"] = "sum_ints"
+    operation: Literal["sum_ints", "memory_fill", "python"] = "sum_ints"
     numbers: list[int] = Field(default_factory=list, max_length=100_000)
+    source_code: str | None = Field(default=None, max_length=65_536)
 
 
 class Job(BaseModel):
@@ -55,6 +56,10 @@ class Job(BaseModel):
     numbers: list[int] = Field(default_factory=list)
     result: int | str | None = None
     error: str | None = None
+
+
+class ClaimedJob(Job):
+    source_code: str | None = None
 
 
 class JobResult(BaseModel):
@@ -78,12 +83,13 @@ def connection() -> Iterator[sqlite3.Connection]:
             job_id TEXT PRIMARY KEY, name TEXT NOT NULL, required_cpu_cores INTEGER NOT NULL,
             required_memory_bytes INTEGER NOT NULL, submitted_at TEXT NOT NULL,
             status TEXT NOT NULL, node_id TEXT, operation TEXT NOT NULL DEFAULT 'sum_ints',
-            input_json TEXT NOT NULL DEFAULT '[]', result_json TEXT, error TEXT
+            input_json TEXT NOT NULL DEFAULT '[]', result_json TEXT, error TEXT, source_code TEXT
         )""")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
         for name, definition in (("operation", "TEXT NOT NULL DEFAULT 'sum_ints'"),
                                  ("input_json", "TEXT NOT NULL DEFAULT '[]'"),
-                                 ("result_json", "TEXT"), ("error", "TEXT")):
+                                 ("result_json", "TEXT"), ("error", "TEXT"),
+                                 ("source_code", "TEXT")):
             if name not in columns:
                 db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
         yield db
@@ -150,10 +156,10 @@ def schedule(request: JobRequest) -> Job:
         operation=request.operation, numbers=request.numbers,
     )
     with connection() as db:
-        db.execute("INSERT INTO jobs (job_id,name,required_cpu_cores,required_memory_bytes,submitted_at,status,node_id,operation,input_json) VALUES (?,?,?,?,?,?,?,?,?)", (
+        db.execute("INSERT INTO jobs (job_id,name,required_cpu_cores,required_memory_bytes,submitted_at,status,node_id,operation,input_json,source_code) VALUES (?,?,?,?,?,?,?,?,?,?)", (
             str(job.job_id), job.name, job.required_cpu_cores, job.required_memory_bytes,
             job.submitted_at.isoformat(), job.status, str(job.node_id) if job.node_id else None,
-            job.operation, json.dumps(job.numbers),
+            job.operation, json.dumps(job.numbers), request.source_code,
         ))
     return job
 
@@ -166,7 +172,7 @@ def job_from_row(row: sqlite3.Row) -> Job:
     return Job(**values)
 
 
-def claim_job(node_id: uuid.UUID) -> Job | None:
+def claim_job(node_id: uuid.UUID) -> ClaimedJob | None:
     cutoff = (datetime.now(UTC) - timedelta(seconds=OFFLINE_AFTER_SECONDS)).isoformat()
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -180,7 +186,7 @@ def claim_job(node_id: uuid.UUID) -> Job | None:
             return None
         db.execute("UPDATE jobs SET status='running' WHERE job_id=? AND status='scheduled'", (row["job_id"],))
         updated = db.execute("SELECT * FROM jobs WHERE job_id=?", (row["job_id"],)).fetchone()
-    return job_from_row(updated)
+    return ClaimedJob(**job_from_row(updated).model_dump(), source_code=updated["source_code"])
 
 
 app = FastAPI(title="MeshCompute Coordinator", version="0.2.0")
@@ -238,11 +244,13 @@ def submit_job(request: JobRequest, authorization: str | None = Header(default=N
     auth(authorization)
     if request.operation == "memory_fill" and request.required_memory_bytes > 8 * 1024**3:
         raise HTTPException(422, "memory_fill is limited to 8 GiB")
+    if request.operation == "python" and not (request.source_code and request.source_code.strip()):
+        raise HTTPException(422, "Python jobs require source_code")
     return schedule(request)
 
 
-@app.get("/api/v1/nodes/{node_id}/jobs/next", response_model=Job | None)
-def next_job(node_id: uuid.UUID, authorization: str | None = Header(default=None)) -> Job | None:
+@app.get("/api/v1/nodes/{node_id}/jobs/next", response_model=ClaimedJob | None)
+def next_job(node_id: uuid.UUID, authorization: str | None = Header(default=None)) -> ClaimedJob | None:
     auth(authorization)
     return claim_job(node_id)
 
